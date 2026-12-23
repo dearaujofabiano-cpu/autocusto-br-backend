@@ -1,11 +1,12 @@
 {
   "name": "autocusto-br-backend",
   "version": "1.0.0",
-  "description": "AutoCusto BR — Backend proxy seguro para Gemini API",
+  "description": "AutoCusto BR, backend: conta de custo com dados do Inmetro e análise por IA",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test": "node --test"
   },
   "dependencies": {
     "cors": "^2.8.5",

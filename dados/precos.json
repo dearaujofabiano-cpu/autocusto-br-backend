@@ -1,0 +1,21 @@
+{
+  "atualizado_em": "2026-12-23",
+  "combustiveis": {
+    "fonte": "ANP, Levantamento de Preços de Combustíveis, preço médio de revenda no Brasil",
+    "url": "https://www.gov.br/anp/pt-br/assuntos/precos-e-defesa-da-concorrencia/precos/levantamento-de-precos-de-combustiveis-ultimas-semanas-pesquisadas",
+    "periodo": { "inicio": "2026-12-13", "fim": "2026-12-19" },
+    "gasolina": 6.45,
+    "etanol": 4.38,
+    "diesel": 7.05,
+    "observacao": "Gasolina comum, etanol hidratado e óleo diesel S10. A ANP publica uma pesquisa nova por semana."
+  },
+  "energia": {
+    "fonte": "ANEEL, dados abertos, tarifas das distribuidoras, residencial B1 convencional",
+    "url": "https://dadosabertos.aneel.gov.br/dataset/tarifas-distribuidoras-energia-eletrica",
+    "consultado_em": "2026-12-23",
+    "tarifa_sem_impostos": 0.807,
+    "impostos_estimados": 0.23,
+    "kwh": 1.05,
+    "observacao": "A ANEEL só publica a tarifa sem impostos: 0,807 é a mediana de TUSD mais TE das 100 distribuidoras com tarifa vigente em 23/12/2026. Os impostos são estimativa, 18% de ICMS mais 5% de PIS e Cofins, cobrados por dentro: 0,807 / (1 - 0,23) = 1,05. O ICMS varia por estado e não entram bandeira tarifária nem iluminação pública."
+  }
+}

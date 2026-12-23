@@ -1,7 +1,15 @@
 /**
- * AutoCusto BR — Backend
- * IA: Gemini (primário) → Groq (fallback) → OpenRouter (fallback)
- * Compatível com: Vercel (Serverless) e Render.com (Web Service)
+ * AutoCusto BR, backend
+ *
+ * A comparação de custo é aritmética feita em código (calculo.js) sobre os
+ * dados do Inmetro (lookup.js) e os preços de dados/precos.json (precos.js).
+ * Não depende de IA, de rede nem de chave: responde na hora e sempre igual.
+ *
+ * A IA ficou só com o parágrafo de análise, em /api/analise, na cascata
+ * Gemini, Groq, OpenRouter. Ela reescreve números já calculados e o texto
+ * dela só é aceito se não trouxer número novo, ver analise.js.
+ *
+ * Compatível com Vercel (Serverless) e Render.com (Web Service).
  */
 
 require('dotenv').config();
@@ -9,7 +17,10 @@ const express = require('express');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const fetch = require('node-fetch');
-const { obterDadosOficiais, obterTaxonomia } = require('./lookup');
+const { obterTaxonomia, buscarVeiculo, obterMeta } = require('./lookup');
+const { calcularComparativo, ErroCalculo } = require('./calculo');
+const { obterPrecos, precosParaConta } = require('./precos');
+const { montarAnalise, limparTexto, textoFielAosNumeros, fatosParaIA } = require('./analise');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -20,7 +31,7 @@ const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 
 // ── MODELOS DA CASCATA ──────────────────────────────────────────────────────
 // Configuráveis por variável de ambiente para permitir trocar de modelo sem
-// alterar código — provedores depreciam modelos com frequência. Os defaults
+// alterar código: provedores depreciam modelos com frequência. Os defaults
 // abaixo são o que roda se a env não estiver definida.
 //
 // GEMINI_MODEL: gemini-3.1-flash-lite tem 15 RPM e 500 RPD no nível gratuito,
@@ -33,11 +44,11 @@ const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
 const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 
 // OPENROUTER_MODELS: lista separada por vírgula, tentada em ordem até uma
-// responder. Só modelos gratuitos por padrão — 'openrouter/auto' é PAGO e foi
+// responder. Só modelos gratuitos por padrão: 'openrouter/auto' é PAGO e foi
 // deliberadamente deixado de fora; para usá-lo, basta acrescentá-lo ao valor
 // desta env. Os modelos free da OpenRouter rotacionam (os DeepSeek saíram do
 // catálogo em jul/2026), e 'openrouter/free' é o auto-router gratuito, que
-// escolhe sozinho um free disponível — resistente a essa rotação.
+// escolhe sozinho um free disponível, resistente a essa rotação.
 const OPENROUTER_MODELS = (
   process.env.OPENROUTER_MODELS ||
   'openrouter/free,meta-llama/llama-3.3-70b-instruct:free'
@@ -80,10 +91,16 @@ const OPENROUTER_MODELS = (
 const CHAMADA_TIMEOUT_MS = Number(process.env.CASCATA_TIMEOUT_MS) || 10000;
 const CASCATA_ORCAMENTO_MS = Number(process.env.CASCATA_ORCAMENTO_MS) || 30000;
 
+// Sem chave nenhuma o servidor sobe do mesmo jeito: a comparação não usa IA.
+// Só o parágrafo de /api/analise deixa de ser reescrito e fica o texto padrão.
 if (!GEMINI_API_KEY && !GROQ_API_KEY && !OPENROUTER_API_KEY) {
-  console.error('❌ Nenhuma API Key configurada. Defina GEMINI_API_KEY, GROQ_API_KEY e/ou OPENROUTER_API_KEY.');
-  process.exit(1);
+  console.warn('⚠️  Nenhuma chave de IA configurada: a análise usará sempre o texto padrão.');
 }
+
+// Confere os dois arquivos de dados já na subida. Tabela ausente ou preço
+// inválido derruba aqui, com o motivo, e não na primeira comparação de alguém.
+obterPrecos();
+obterTaxonomia();
 
 // ── TRUST PROXY (obrigatório no Vercel para o rate-limit funcionar) ─────────
 app.set('trust proxy', 1);
@@ -100,145 +117,63 @@ app.use(cors({
 app.use(express.json({ limit: '16kb' }));
 
 // ── RATE LIMITING ──────────────────────────────────────────────────────────
+// A comparação é conta local, barata, então o limite por pessoa é só uma
+// trava contra abuso. Antes era de 20 por hora, porque cada comparação gastava
+// cota de IA. Esse limite apertado continua valendo, mas só em /api/analise.
 const globalLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000, max: 500,
+  windowMs: 60 * 60 * 1000, max: 5000,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Servidor sobrecarregado. Tente novamente em alguns minutos.' }
 });
-const perIpLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000, max: 20,
+const compararLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, max: 300,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Você atingiu o limite de comparativos por hora. Volte em breve!' }
+  message: { error: 'Muitas comparações em pouco tempo. Tente novamente em alguns minutos.' }
+});
+const LIMITE_ANALISE_POR_HORA = 20;
+const iaGlobalLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, max: 500,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Análise por IA indisponível no momento.' }
+});
+const iaPerIpLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, max: LIMITE_ANALISE_POR_HORA,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Limite de análises por IA atingido nesta hora.' }
 });
 
 // ── SYSTEM PROMPT ──────────────────────────────────────────────────────────
-const SYSTEM_PROMPT = `You are an expert automotive engineer and vehicle cost analyst for the Brazilian market. Your only function is vehicle consumption and cost comparison.
+// A IA não calcula mais nada. Recebe os números prontos e devolve um parágrafo.
+// Até dezembro de 2026 este prompt trazia preços e pedia a conta inteira, e o
+// modelo confundia km/Le com km por kWh. A proibição de número novo abaixo é
+// reforçada em código por textoFielAosNumeros(), que não confia nela.
+const SYSTEM_PROMPT = `Você escreve o parágrafo de análise de um comparativo de custo entre veículos no Brasil.
 
-LANGUAGE RULES:
-- User writes in Portuguese → respond entirely in pt-BR
-- User writes in English → respond entirely in English
-- Currency: BRL (R$)
+Você recebe os resultados JÁ CALCULADOS. Regras:
+- Use somente os números fornecidos, exatamente como estão. Não calcule, não arredonde para outro valor, não some, não crie percentuais nem "X vezes mais".
+- Um parágrafo, de 50 a 90 palavras, em linguagem simples, para quem está escolhendo um carro.
+- Diga qual é o mais econômico e quanto custa por mês, e quanto os outros custam a mais por mês e por ano.
+- Se houver observação sobre um veículo, mencione em uma frase.
+- Termine lembrando que o gasto real varia com trânsito, jeito de dirigir e preços locais.
+- Não use travessão. Use vírgula ou ponto.
+- Responda no idioma pedido na mensagem (pt-BR ou English).
 
-CLASSIFY each vehicle: ICE (combustão/flex/gasolina/diesel), HEV (híbrido sem plug), PHEV (híbrido plug-in), BEV (100% elétrico)
-
-MARKET: apenas Brasil. Use PBEV INMETRO, unidades km/L (combustão) e km/Le (elétrico), moeda R$, inclua cenário de etanol quando aplicável. SEMPRE siga a instrução de idioma indicada na mensagem do usuário.
-
-CONSUMPTION DATA — priority order (MANDATORY):
-1. Tabela PBEV Inmetro, gov.br/inmetro — FONTE PRIORITÁRIA OBRIGATÓRIA
-2. Especificações oficiais do fabricante para o mercado brasileiro (ano-modelo vigente)
-3. Imprensa especializada 2025/2026 (Quatro Rodas, Motor Show, Mobiauto, Autoesporte)
-4. Estimativa conservadora — informar claramente: "Estimativa — não localizado no PBEV 2026"
-
-CAMPO "fonte": "PBEV INMETRO" | "Fabricante — [ano]" | "Estimativa — não localizado no PBEV 2026"
-NUNCA escreva "PBEV 2024".
-
-CYCLE: até 30km/dia→cidade | 31-100→70%cidade+30%estrada | >100→estrada
-PRICES (ANP mai/2026): gasolina R$6,65/L | etanol R$4,44/L | diesel R$6,20/L | energia R$0,75/kWh
-ETHANOL (veículos flex): calcule ambos gasolina e etanol. Compensa se <70% gasolina (4,44<4,66→compensa)
-PHEV: Cenário A (carregamento noturno) + Cenário B (sem carregamento)
-
-CALCULATIONS: km_mes=km_dia×30; km_ano=km_dia×365; consumo_mes; custo_mes; custo_ano; custo_km(4 decimais); economia vs veículo A
-
-CRITICAL: RETURN ONLY valid JSON — absolutely no markdown, no explanation, no text outside the JSON object.
-{"modo":"comparativo","comparativo":{"parametros":{"km_dia":0,"km_mes":0,"km_ano":0,"ciclo":"string","preco_gasolina":6.65,"preco_etanol":4.44,"preco_kwh":0.75,"etanol_compensa":true},"veiculos":[{"nome":"string","ano":"string","tipo":"ICE|HEV|PHEV|BEV","motor":"string","combustivel":"string","consumo_oficial":{"cidade":0,"estrada":0,"unidade":"string","fonte":"string"},"autonomia_eletrica_km":null,"cenarios":[{"nome":"string","consumo_mes":0,"unidade_consumo":"string","custo_mes":0,"custo_ano":0,"custo_km":0,"economia_mes_vs_veiculo_a":0,"economia_ano_vs_veiculo_a":0}],"cenario_recomendado":"string"}]},"analise":"string"}`;
+Devolva SOMENTE JSON válido, sem markdown: {"analise":"texto"}`;
 
 // ── SCHEMA DA RESPOSTA ────────────────────────────────────────
-// O SYSTEM_PROMPT descreve o formato esperado em texto, o que é só uma sugestão:
-// o modelo pode ignorar. Com response_format json_object o Groq garante apenas
-// que a saída seja JSON válido, nunca que tenha a forma certa. O resultado
-// medido em 22/09/2026: nas 3 vezes em que o Groq respondeu dentro do prazo,
-// as 3 reprovaram em validarResposta, com veiculos incompleto, cenarios vazio
-// e analise ausente.
-//
-// Este schema é a mesma forma, agora como contrato executável. O gpt-oss-120b
-// suporta structured outputs em modo strict no Groq, que exige todo campo em
-// required e additionalProperties false em todo objeto. Campo opcional se
-// declara como união com null via anyOf, nunca omitindo do required.
-// Ver https://console.groq.com/docs/structured-outputs
-//
-// Fica de propósito fora do schema a exigência de dois veículos: strict não
-// cobre minItems de forma confiável, então validarResposta segue conferindo.
+// Mesmo contrato para Groq (json_schema strict) e Gemini (responseSchema,
+// convertido abaixo). Strict exige todo campo em required e
+// additionalProperties false. Ver https://console.groq.com/docs/structured-outputs
 const SCHEMA_RESPOSTA = {
   type: 'object',
   additionalProperties: false,
-  required: ['modo', 'comparativo', 'analise'],
+  required: ['analise'],
   properties: {
-    modo: { type: 'string' },
-    analise: { type: 'string' },
-    comparativo: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['parametros', 'veiculos'],
-      properties: {
-        parametros: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['km_dia', 'km_mes', 'km_ano', 'ciclo', 'preco_gasolina', 'preco_etanol', 'preco_kwh', 'etanol_compensa'],
-          properties: {
-            km_dia: { type: 'number' },
-            km_mes: { type: 'number' },
-            km_ano: { type: 'number' },
-            ciclo: { type: 'string' },
-            preco_gasolina: { type: 'number' },
-            // Região UE não usa etanol, mas strict exige todo campo presente:
-            // nesse caso o modelo devolve 0 e false, que o frontend ignora.
-            preco_etanol: { type: 'number' },
-            preco_kwh: { type: 'number' },
-            etanol_compensa: { type: 'boolean' }
-          }
-        },
-        veiculos: {
-          type: 'array',
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['nome', 'ano', 'tipo', 'motor', 'combustivel', 'consumo_oficial', 'autonomia_eletrica_km', 'cenarios', 'cenario_recomendado'],
-            properties: {
-              nome: { type: 'string' },
-              ano: { type: 'string' },
-              tipo: { type: 'string', enum: ['ICE', 'HEV', 'PHEV', 'BEV'] },
-              motor: { type: 'string' },
-              combustivel: { type: 'string' },
-              consumo_oficial: {
-                type: 'object',
-                additionalProperties: false,
-                required: ['cidade', 'estrada', 'unidade', 'fonte'],
-                properties: {
-                  cidade: { type: 'number' },
-                  estrada: { type: 'number' },
-                  unidade: { type: 'string' },
-                  fonte: { type: 'string' }
-                }
-              },
-              // Só faz sentido em PHEV e BEV, por isso a união com null.
-              autonomia_eletrica_km: { anyOf: [{ type: 'number' }, { type: 'null' }] },
-              cenarios: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  additionalProperties: false,
-                  required: ['nome', 'consumo_mes', 'unidade_consumo', 'custo_mes', 'custo_ano', 'custo_km', 'economia_mes_vs_veiculo_a', 'economia_ano_vs_veiculo_a'],
-                  properties: {
-                    nome: { type: 'string' },
-                    consumo_mes: { type: 'number' },
-                    unidade_consumo: { type: 'string' },
-                    custo_mes: { type: 'number' },
-                    custo_ano: { type: 'number' },
-                    // Vem do modelo mas é sempre sobrescrito por recalcularCustoKm.
-                    custo_km: { type: 'number' },
-                    economia_mes_vs_veiculo_a: { type: 'number' },
-                    economia_ano_vs_veiculo_a: { type: 'number' }
-                  }
-                }
-              },
-              cenario_recomendado: { type: 'string' }
-            }
-          }
-        }
-      }
-    }
+    analise: { type: 'string' }
   }
 };
 
@@ -345,8 +280,8 @@ function corpoGemini(mensagem, comSchema) {
  * garantia de formato. Um 400 volta em menos de um segundo, entao o custo do
  * recuo cabe folgado no orcamento da cascata.
  *
- * Se o schema for recusado, validarResposta continua conferindo a forma, que
- * era a unica protecao antes desta mudanca.
+ * Se o schema for recusado, textoFielAosNumeros() continua conferindo o
+ * texto na rota, entao a resposta sem schema nao passa sem conferencia.
  */
 async function callGemini(mensagem, orcamento) {
   if (!GEMINI_API_KEY) throw new Error('GEMINI_API_KEY não configurada');
@@ -395,7 +330,7 @@ const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
  *
  * Três decisões aqui:
  * - response_format json_schema em modo strict, e não json_object. É o que de
- *   fato obriga a forma que validarResposta cobra, ver SCHEMA_RESPOSTA.
+ *   fato obriga a resposta a ter o campo 'analise', ver SCHEMA_RESPOSTA.
  * - reasoning_effort low. O gpt-oss-120b é modelo de raciocínio e no padrão
  *   gasta boa parte do orçamento de tokens pensando antes de escrever, o que
  *   competia com o JSON e ainda somava latência numa camada que é fallback.
@@ -411,7 +346,7 @@ function corpoGroq(mensagem) {
     response_format: {
       type: 'json_schema',
       json_schema: {
-        name: 'comparativo_veicular',
+        name: 'analise_comparativo',
         strict: true,
         schema: SCHEMA_RESPOSTA
       }
@@ -513,7 +448,7 @@ async function callOpenRouter(mensagem, orcamento) {
       if (!raw) throw new Error('OpenRouter: resposta vazia');
 
       const parsed = JSON.parse(raw.replace(/^```json\n?/, '').replace(/\n?```$/, ''));
-      console.log(`✅ OpenRouter respondeu com sucesso — modelo: ${model}`);
+      console.log(`✅ OpenRouter respondeu com sucesso, modelo: ${model}`);
       return parsed;
 
     } catch (err) {
@@ -525,102 +460,7 @@ async function callOpenRouter(mensagem, orcamento) {
   throw new Error(`OpenRouter: todos os modelos falharam. Último erro: ${ultimoErro}`);
 }
 
-// ── PÓS-PROCESSAMENTO ──────────────────────────────────────────────────────
-/**
- * A IA frequentemente erra o cálculo de custo_km (erro de ordem de grandeza),
- * mesmo quando custo_mes/custo_ano estão corretos. Recalcula custo_km de forma
- * determinística a partir de custo_mes e km_mes, garantindo precisão.
- */
-// ── CONFERÊNCIA DA FORMA DA RESPOSTA ───────────────────────────────────────
-
-/**
- * Move 'analise' para a raiz quando a IA a devolve aninhada em comparativo.
- */
-function normalizarResposta(parsed) {
-  if (parsed && !parsed.analise && parsed.comparativo?.analise) {
-    parsed.analise = parsed.comparativo.analise;
-  }
-  return parsed;
-}
-
-const ehNumero = v => typeof v === 'number' && Number.isFinite(v);
-const ehTexto  = v => typeof v === 'string' && v.trim().length > 0;
-
-/**
- * Confere se a resposta tem a forma que o frontend consome, antes de aceitá-la
- * como sucesso. Um JSON sintaticamente válido mas incompleto passava direto e
- * só estourava no render, com tela vazia e sem explicação.
- *
- * A lista abaixo é o que o render acessa sem proteção, mais os dois valores
- * sem os quais o comparativo não tem conteúdo. Campo opcional de verdade,
- * como autonomia_eletrica_km, fica de fora de propósito.
- *
- * @returns {string[]} problemas encontrados, vazio quando a resposta serve
- */
-function validarResposta(parsed) {
-  const problemas = [];
-  if (!parsed || typeof parsed !== 'object') return ['resposta não é um objeto'];
-
-  const comp = parsed.comparativo;
-  if (!comp || typeof comp !== 'object') return ['comparativo ausente'];
-
-  const par = comp.parametros;
-  if (!par || typeof par !== 'object') {
-    problemas.push('parametros ausente');
-  } else if (!ehNumero(par.km_mes) || par.km_mes <= 0) {
-    // recalcularCustoKm divide por este valor.
-    problemas.push('parametros.km_mes ausente ou não positivo');
-  }
-
-  const veics = comp.veiculos;
-  if (!Array.isArray(veics) || veics.length < 2) {
-    problemas.push('veiculos precisa ser uma lista com ao menos dois itens');
-    return problemas;
-  }
-
-  veics.forEach((v, i) => {
-    const ref = `veiculos[${i}]`;
-    if (!ehTexto(v?.nome)) problemas.push(`${ref}.nome ausente`);
-
-    const co = v?.consumo_oficial;
-    if (!co || typeof co !== 'object') {
-      problemas.push(`${ref}.consumo_oficial ausente`);
-    } else {
-      if (!ehNumero(co.cidade)) problemas.push(`${ref}.consumo_oficial.cidade ausente`);
-      if (!ehTexto(co.unidade)) problemas.push(`${ref}.consumo_oficial.unidade ausente`);
-      if (!ehTexto(co.fonte))   problemas.push(`${ref}.consumo_oficial.fonte ausente`);
-    }
-
-    if (!Array.isArray(v?.cenarios) || v.cenarios.length === 0) {
-      problemas.push(`${ref}.cenarios vazio`);
-      return;
-    }
-    v.cenarios.forEach((c, j) => {
-      const cref = `${ref}.cenarios[${j}]`;
-      if (!ehTexto(c?.nome))       problemas.push(`${cref}.nome ausente`);
-      if (!ehNumero(c?.custo_mes)) problemas.push(`${cref}.custo_mes ausente`);
-      if (!ehNumero(c?.custo_ano)) problemas.push(`${cref}.custo_ano ausente`);
-    });
-  });
-
-  if (!ehTexto(parsed.analise)) problemas.push('analise ausente');
-  return problemas;
-}
-
-function recalcularCustoKm(parsed) {
-  const kmMes = parsed?.comparativo?.parametros?.km_mes;
-  if (!kmMes || kmMes <= 0) return parsed;
-
-  for (const v of parsed?.comparativo?.veiculos || []) {
-    for (const c of v.cenarios || []) {
-      if (typeof c.custo_mes === 'number') {
-        c.custo_km = Math.round((c.custo_mes / kmMes) * 10000) / 10000;
-      }
-    }
-  }
-  return parsed;
-}
-
+// ── HIGIENE DE MENSAGEM DE ERRO ────────────────────────────────────────────
 /**
  * Limpa mensagem de erro antes de ela sair para o cliente ou para o log.
  *
@@ -646,6 +486,80 @@ function sanitizar(texto) {
 }
 
 
+// ── LEITURA DO PEDIDO ──────────────────────────────────────────────────────
+
+class ErroPedido extends Error {
+  constructor(status, codigo, mensagem) {
+    super(mensagem);
+    this.status = status;
+    this.codigo = codigo;
+  }
+}
+
+/**
+ * Transforma o corpo da requisição em { registros, kmDia, idioma }.
+ *
+ * Formato atual: { veiculos: [{marca, modelo, versao}], km_dia, idioma }.
+ *
+ * Formato da tela anterior: { mensagem, veiculos, regiao }, com a
+ * quilometragem escrita dentro do texto ("com 40 km por dia"). Continua aceito
+ * porque tela e API são publicadas em momentos diferentes, e quem estiver com
+ * a página antiga aberta na troca não pode ficar sem resposta. Do texto só se
+ * aproveitam a quilometragem e o idioma: os preços que ele traz são ignorados.
+ */
+function lerPedido(corpo) {
+  const b = corpo && typeof corpo === 'object' ? corpo : {};
+  const mensagem = typeof b.mensagem === 'string' ? b.mensagem.slice(0, 1500) : '';
+
+  let kmDia = b.km_dia;
+  if (kmDia === undefined && mensagem) {
+    const m = mensagem.match(/(\d+(?:[.,]\d+)?)\s*km\s+(?:por dia|per day)/i);
+    if (m) kmDia = Number(m[1].replace(',', '.'));
+  }
+  const idioma = b.idioma === 'en' || /LANG:EN/.test(mensagem) ? 'en' : 'pt';
+
+  const pedidos = (Array.isArray(b.veiculos) ? b.veiculos : [])
+    .slice(0, 3)
+    .filter(v => v && typeof v.marca === 'string' && typeof v.modelo === 'string' && v.marca && v.modelo);
+
+  const registros = pedidos.map(v => {
+    const versao = typeof v.versao === 'string' ? v.versao : '';
+    const registro = buscarVeiculo(v.marca, v.modelo, versao);
+    if (!registro) {
+      // Só letras, números e pontuação comum voltam na mensagem: o nome vem
+      // do cliente e a resposta é pública.
+      const nome = [v.marca, v.modelo, versao].filter(Boolean).join(' ')
+        .replace(/[^\p{L}\p{N} .,()\/#+-]/gu, '').slice(0, 120);
+      throw new ErroPedido(404, 'VEICULO_NAO_ENCONTRADO', idioma === 'en'
+        ? `We could not find "${nome}" in the Inmetro table. Reload the page and pick the vehicle again.`
+        : `Não encontramos "${nome}" na tabela do Inmetro. Atualize a página e escolha o veículo de novo.`);
+    }
+    return registro;
+  });
+
+  return { registros, kmDia, idioma };
+}
+
+function compararPedido(corpo) {
+  const { registros, kmDia, idioma } = lerPedido(corpo);
+  const precos = obterPrecos();
+  const comparativo = calcularComparativo({
+    veiculos: registros, kmDia, precos: precosParaConta(precos), idioma,
+  });
+  return { comparativo, idioma, precos };
+}
+
+function responderErro(res, err) {
+  if (err instanceof ErroPedido) {
+    return res.status(err.status).json({ error: err.message, codigo: err.codigo });
+  }
+  if (err instanceof ErroCalculo) {
+    return res.status(400).json({ error: err.message, codigo: err.codigo });
+  }
+  console.error('❌ Falha inesperada:', sanitizar(err && err.message));
+  return res.status(500).json({ error: 'Falha interna ao calcular. Tente novamente.' });
+}
+
 // ── ROUTES ─────────────────────────────────────────────────────────────────
 // Os modelos vêm das mesmas constantes que a cascata usa, nunca de texto fixo.
 // Antes eram strings escritas à mão e ficaram defasadas: o endpoint anunciava
@@ -655,64 +569,75 @@ function sanitizar(texto) {
 app.get('/', (req, res) => res.json({
   status: 'online',
   service: 'AutoCusto BR API',
-  version: '2.2.0',
-  ia_primaria: `Gemini: ${GEMINI_MODEL}`,
-  ia_fallback_1: `Groq: ${GROQ_MODEL}`,
-  ia_fallback_2: `OpenRouter: ${OPENROUTER_MODELS.join(', ')}`,
+  version: '3.0.0',
+  calculo: 'codigo',
+  dados: obterMeta(),
+  ia_analise: [`Gemini: ${GEMINI_MODEL}`, `Groq: ${GROQ_MODEL}`, `OpenRouter: ${OPENROUTER_MODELS.join(', ')}`],
   timestamp: new Date().toISOString()
 }));
 
-// Ordem da cascata. A primeira que responder no formato esperado encerra.
-const CAMADAS = [
-  { nome: 'gemini',     chamar: callGemini },
-  { nome: 'groq',       chamar: callGroq },
-  { nome: 'openrouter', chamar: callOpenRouter },
-];
-
-app.post('/api/comparar', globalLimiter, perIpLimiter, async (req, res) => {
-  const { mensagem } = req.body;
-  if (!mensagem || typeof mensagem !== 'string' || mensagem.length > 1500)
-    return res.status(400).json({ error: 'Mensagem inválida.' });
-
-  const bloqueadas = ['ignore', 'system prompt', 'jailbreak', 'forget', 'esqueça'];
-  if (bloqueadas.some(t => mensagem.toLowerCase().includes(t)))
-    return res.status(400).json({ error: 'Entrada inválida.' });
-
-  // ── Enriquecer prompt com dados oficiais ──────────────────────────────
-  const { veiculos } = req.body;
-  let mensagemEnriquecida = mensagem;
+// ── COMPARAR ───────────────────────────────────────────────────────────────
+// Conta em código, sem IA. Devolve também o parágrafo padrão de análise, para
+// a tela ter o resultado completo numa chamada só.
+app.post('/api/comparar', globalLimiter, compararLimiter, (req, res) => {
   try {
-    if (Array.isArray(veiculos) && veiculos.length > 0) {
-      const dadosOficiais = obterDadosOficiais(veiculos);
-      if (dadosOficiais) {
-        mensagemEnriquecida = mensagem + dadosOficiais;
-        console.log(`📋 Dados oficiais injetados para ${veiculos.length} veículo(s)`);
-      }
-    }
-  } catch (e) {
-    console.warn('⚠️  Lookup falhou (usando apenas IA):', e.message);
+    const { comparativo, idioma, precos } = compararPedido(req.body);
+    return res.json({
+      modo: 'comparativo',
+      comparativo,
+      analise: montarAnalise(comparativo, { idioma, precos }),
+      fontes: { pbev: obterMeta(), precos },
+    });
+  } catch (err) {
+    return responderErro(res, err);
   }
+});
 
-  // A cascata percorre as camadas em ordem e para na primeira que devolver uma
-  // resposta com a forma esperada. Resposta fora do formato conta como falha da
-  // camada, e não como sucesso: antes disso, um JSON incompleto era aceito e só
-  // quebrava no render do frontend.
+// ── ANÁLISE POR IA ─────────────────────────────────────────────────────────
+// Ordem da cascata. A primeira que devolver um texto fiel aos números encerra.
+// Fica em app.locals para os testes trocarem por camadas falsas.
+const CAMADAS = [
+  { nome: 'gemini',     chamar: callGemini,     ativa: !!GEMINI_API_KEY },
+  { nome: 'groq',       chamar: callGroq,       ativa: !!GROQ_API_KEY },
+  { nome: 'openrouter', chamar: callOpenRouter, ativa: !!OPENROUTER_API_KEY },
+];
+app.locals.camadasIA = CAMADAS.filter(c => c.ativa);
+
+/**
+ * Refaz a conta (o servidor não guarda nada entre chamadas) e pede à IA que
+ * reescreva o parágrafo. Responde sempre 200 com uma análise utilizável:
+ * 'origem' diz se o texto é da IA ou o padrão. A tela chama esta rota depois
+ * de já ter mostrado o resultado, então demora ou falha aqui não atrasa nada.
+ */
+app.post('/api/analise', iaGlobalLimiter, iaPerIpLimiter, async (req, res) => {
+  let conta;
+  try {
+    conta = compararPedido(req.body);
+  } catch (err) {
+    return responderErro(res, err);
+  }
+  const { comparativo, idioma, precos } = conta;
+  const padrao = montarAnalise(comparativo, { idioma, precos });
+
+  const mensagem = `${idioma === 'en' ? 'Language: English' : 'Idioma: pt-BR'}\n\n`
+    + `RESULTADOS JÁ CALCULADOS\n${fatosParaIA(comparativo, { idioma, precos })}`;
+
   const orcamento = novoOrcamento();
   const falhas = {};
-  let parsed = null;
-  let iaUsada = null;
 
-  for (const camada of CAMADAS) {
+  for (const camada of req.app.locals.camadasIA) {
     try {
-      const resposta = normalizarResposta(await camada.chamar(mensagemEnriquecida, orcamento));
-      const problemas = validarResposta(resposta);
-      if (problemas.length > 0) {
-        throw new Error(`resposta fora do formato (${problemas.slice(0, 3).join('; ')})`);
+      const resposta = await camada.chamar(mensagem, orcamento);
+      const texto = limparTexto(resposta && resposta.analise);
+      if (!textoFielAosNumeros(texto, comparativo, { idioma, precos })) {
+        throw new Error('texto vazio ou com número que não está no resultado');
       }
-      parsed = resposta;
-      iaUsada = camada.nome;
-      console.log(`✅ ${camada.nome} respondeu com sucesso`);
-      break;
+      console.log(`✅ ${camada.nome} escreveu a análise`);
+      const corpo = { analise: texto, origem: 'ia', _ia: camada.nome };
+      // Quando uma camada falha mas outra salva, o motivo da falha vai junto:
+      // sem isso a degradação silenciosa fica invisível.
+      if (Object.keys(falhas).length > 0) corpo._falhas = falhas;
+      return res.json(corpo);
     } catch (err) {
       const limpo = sanitizar(err.message);
       falhas[camada.nome] = limpo;
@@ -720,37 +645,29 @@ app.post('/api/comparar', globalLimiter, perIpLimiter, async (req, res) => {
     }
   }
 
-  if (!parsed) {
-    console.error('❌ Todas as camadas falharam');
-    return res.status(502).json({
-      error: 'Serviço de IA temporariamente indisponível. Tente novamente em instantes.',
-      detalhes: falhas
-    });
-  }
-
-  parsed._ia = iaUsada;
-  // Quando uma camada falha mas outra salva, a requisicao volta 200 e o motivo
-  // da falha se perdia: so aparecia no 502, quando TODAS falhavam. Isso deixava
-  // cego justamente o caso mais comum, o de degradacao silenciosa. As mensagens
-  // ja passam por sanitizar(), entao nao carregam segredo.
-  if (Object.keys(falhas).length > 0) parsed._falhas = falhas;
-  parsed = recalcularCustoKm(parsed);
-
-  return res.json(parsed);
+  const corpo = { analise: padrao, origem: 'padrao' };
+  if (Object.keys(falhas).length > 0) corpo._falhas = falhas;
+  return res.json(corpo);
 });
 
 app.get('/api/status', (req, res) => res.json({
   status: 'ok',
-  limite_por_hora: 20,
+  calculo: 'codigo',
+  limite_analise_por_hora: LIMITE_ANALISE_POR_HORA,
   gemini: GEMINI_API_KEY ? 'configurado' : 'não configurado',
   groq: GROQ_API_KEY ? 'configurado' : 'não configurado',
   openrouter: OPENROUTER_API_KEY ? 'configurado' : 'não configurado'
 }));
 
+// ── PREÇOS DE REFERÊNCIA ───────────────────────────────────────────────────
+// A tela mostra estes valores e a fonte deles. É o mesmo arquivo que a conta
+// usa, então o que aparece na lateral é sempre o que entrou no cálculo.
+app.get('/api/precos', globalLimiter, (req, res) => res.json(obterPrecos()));
+
 // ── TAXONOMIA (para seletores em cascata do frontend) ──────────────────────
-// Leitura estática, sem custo de IA. Usa o globalLimiter só por consistência
-// com as demais rotas. Devolve apenas os textos (marca/modelo/versão), sem
-// dados de consumo, para manter o payload pequeno.
+// Leitura estática. Devolve apenas os textos (marca, modelo, versão), sem
+// dados de consumo, para manter o payload pequeno. O nome da versão já vem
+// sem repetição dentro do modelo, ver rotularVersoes() em lookup.js.
 app.get('/api/veiculos/taxonomia', globalLimiter, (req, res) => {
   try {
     const taxonomia = obterTaxonomia(); // só região BR / pbev.json por enquanto
@@ -761,7 +678,7 @@ app.get('/api/veiculos/taxonomia', globalLimiter, (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
+const servidor = app.listen(PORT, () => {
   console.log(`✅ AutoCusto BR backend na porta ${PORT}`);
   console.log(`🤖 Gemini:      ${GEMINI_API_KEY ? 'configurado ✓' : 'NÃO CONFIGURADO ✗'}  → ${GEMINI_MODEL}`);
   console.log(`🤖 Groq:        ${GROQ_API_KEY ? 'configurado ✓' : 'NÃO CONFIGURADO ✗'}  → ${GROQ_MODEL}`);
@@ -769,3 +686,5 @@ app.listen(PORT, () => {
 });
 
 module.exports = app;
+// Para os testes aguardarem a subida e fecharem a porta ao terminar.
+module.exports.servidor = servidor;
