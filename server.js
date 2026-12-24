@@ -15,6 +15,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const { lerOrigens, origemPermitida } = require('./origens');
 const rateLimit = require('express-rate-limit');
 const fetch = require('node-fetch');
 const { obterTaxonomia, buscarVeiculo, obterMeta } = require('./lookup');
@@ -27,7 +28,7 @@ const PORT = process.env.PORT || 3000;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
-const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
+const ORIGENS_PERMITIDAS = lerOrigens(process.env.ALLOWED_ORIGIN);
 
 // ── MODELOS DA CASCATA ──────────────────────────────────────────────────────
 // Configuráveis por variável de ambiente para permitir trocar de modelo sem
@@ -107,8 +108,8 @@ app.set('trust proxy', 1);
 
 // ── CORS ───────────────────────────────────────────────────────────────────
 app.use(cors({
-  origin: ALLOWED_ORIGIN === '*' ? '*' : (origin, cb) => {
-    if (!origin || origin === ALLOWED_ORIGIN) cb(null, true);
+  origin: ORIGENS_PERMITIDAS.includes('*') ? '*' : (origin, cb) => {
+    if (origemPermitida(origin, ORIGENS_PERMITIDAS)) cb(null, true);
     else cb(new Error('CORS: origem não autorizada'));
   },
   methods: ['POST', 'GET', 'OPTIONS'],
